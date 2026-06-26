@@ -6,6 +6,7 @@ Authors: Beneficial AI Foundation
 import VCVio.CryptoFoundations.SecExp
 import VCVio.CryptoFoundations.PRG
 import VCVio.OracleComp.Constructions.SampleableType
+import VCVio.OracleComp.QueryTracking.QueryBound
 import VCVio.OracleComp.SimSemantics.Append
 
 /-!
@@ -76,32 +77,77 @@ end pppSecuritySpec
 outputting a guess bit. -/
 abbrev PPPAdversary (Sigma I R : Type) := OracleComp (pppSecuritySpec Sigma I R) Bool
 
-/-- Sample a fresh input when none is provided; return the given input otherwise. -/
+/-- Sample a fresh input when none is provided; return the given input otherwise.
+Figure 7 from Double Ratchet -/
 def sampleIfNecessary [SampleableType I] (i : Option I) :
     StateT (GameState Sigma I R) ProbComp I :=
-  sorry
+  match i with
+  | some i => pure i
+  | none => do
+    let i ← liftM ($ᵗ I : ProbComp I)
+    modify fun state => { state with corr := false }
+    return i
 
-/-- Process oracle: advances the scheme state and returns the produced output. -/
+/-- Process oracle: advances the scheme state and returns the produced output.
+
+This corresponds to Figure 7 from the Double Ratchet paper. The stored state is
+updated with the newly computed state component. -/
 def oracleProcess [SampleableType I] (ppp : PRFPRNGScheme K Sigma I R) :
     QueryImpl (Option I →ₒ R) (StateT (GameState Sigma I R) ProbComp) :=
-  sorry
+  fun i? => do
+    let i ← sampleIfNecessary i?
+    let state : GameState Sigma I R ← get
+    let updated : Sigma × R := ppp.up state.σ i
+    set ({ state with σ := updated.1 } : GameState Sigma I R)
+    return updated.2
 
-/-- PRF challenge oracle: real response at `b = false`, random at `b = true`. -/
+/-- PRF challenge oracle: real response at `b = false`, random at `b = true`.
+
+This corresponds to Figure 7 from the Double Ratchet paper. The game records
+that the PRF challenge has been issued. -/
 def oracleChallPrf (b : Bool) (F : I → R)
     (ppp : PRFPRNGScheme K Sigma I R) :
     QueryImpl (I →ₒ Option (Sigma × R)) (StateT (GameState Sigma I R) ProbComp) :=
-  sorry
+  fun i => do
+    let state : GameState Sigma I R ← get
+    if state.corr ∨ state.prng then
+      return none
+    else
+      let updated : Sigma × R := ppp.up state.σ i
+      set ({ state with prf := true } : GameState Sigma I R)
+      return some (updated.1, if b then F i else updated.2)
 
-/-- PRNG challenge oracle: real output at `b = false`, random at `b = true`. -/
+/-- PRNG challenge oracle: real output at `b = false`, random at `b = true`.
+  Figure 7 from Double Ratchet -/
 def oracleChallPrng [SampleableType I] [SampleableType R] (b : Bool)
     (ppp : PRFPRNGScheme K Sigma I R) :
     QueryImpl (Option I →ₒ Option R) (StateT (GameState Sigma I R) ProbComp) :=
-  sorry
+  fun i? => do
+    let i ← sampleIfNecessary i?
+    let state : GameState Sigma I R ← get
+    if state.corr ∨ state.prf then
+      return none
+    else
+      let updated : Sigma × R := ppp.up state.σ i
+      set ({ state with prng := true, σ := updated.1 } : GameState Sigma I R)
+      let r ← if b then liftM ($ᵗ R : ProbComp R) else pure updated.2
+      return some r
 
-/-- Corruption oracle: exposes the current scheme state. -/
+/-- Corruption oracle: exposes the current scheme state.
+
+Figure 7 returns the state when corruption is allowed. The paper does not
+explicitly state an assignment to the corruption flag, but we encode that
+intended meaning here so later challenge-oracle guards can observe that a
+corruption occurred. -/
 def oracleCorr (Sigma I R : Type) :
     QueryImpl (Unit →ₒ Option Sigma) (StateT (GameState Sigma I R) ProbComp) :=
-  sorry
+  fun _ => do
+    let state : GameState Sigma I R ← get
+    if state.prf then
+      return none
+    else
+      set ({ state with corr := true } : GameState Sigma I R)
+      return some state.σ
 
 /-- Uniform-randomness oracle lifted to the game-state monad. -/
 def oracleUnif (Sigma I R : Type) :
@@ -133,12 +179,17 @@ def pppRealExp [SampleableType K] [SampleableType I] [SampleableType R]
                   (initGameState (ppp.init k))
   return b'
 
-/-- Ideal experiment: runs the adversary against the ideal (`b = true`) oracles. -/
+/-- Ideal experiment: runs the adversary against the ideal (`b = true`) oracles.
+Similar to the real experiment, only change is `b = true`. -/
 def pppIdealExp [SampleableType K] [SampleableType I] [SampleableType R]
     [SampleableType (I → R)]
     (ppp : PRFPRNGScheme K Sigma I R) (adversary : PPPAdversary Sigma I R) :
-    ProbComp Bool :=
-    sorry
+    ProbComp Bool := do
+    let k ← $ᵗ K
+    let F ← $ᵗ (I → R)
+    let (b', _) ← (simulateQ (pppSecurityImpl true F ppp) adversary).run
+                    (initGameState (ppp.init k))
+    return b'
 
 /-- The PRF-PRNG advantage: the gap between the adversary's success probabilities
 in the real and ideal experiments. -/
@@ -188,22 +239,27 @@ def oraclePerm (g : X → X) : QueryImpl (X →ₒ X) ProbComp :=
 def prpQueryImpl (g : X → X) : QueryImpl (PRPOracleSpec X) ProbComp :=
   oracleUnif + oraclePerm g
 
-/-- Real experiment: runs the adversary against the keyed permutation. -/
+/-- Real experiment: samples a key and runs the adversary against the keyed
+permutation. The key generation step is the experiment's source of key
+randomness. -/
 def prpRealExp (prp : PRPScheme K X) (adversary : PRPAdversary X) :
-    ProbComp Bool :=
-    sorry
+    ProbComp Bool := do
+    let k ← prp.keygen
+    simulateQ (prpQueryImpl (prp.perm k)) adversary
 
 /-- Ideal experiment: runs the adversary against a uniformly random permutation. -/
 def prpIdealExp [SampleableType (Equiv.Perm X)] (adversary : PRPAdversary X) :
     ProbComp Bool := do
   let π ← $ᵗ (Equiv.Perm X)
-  simulateQ (prpQueryImpl fun x => π x) adversary
+  simulateQ (prpQueryImpl π) adversary
 
 /-- The PRP advantage: the gap between the adversary's success probabilities in
-the real and ideal experiments. -/
+the real and ideal experiments.
+Distinguishing game advantage, as defined in Double Ratchet.
+-/
 noncomputable def prpAdvantage [SampleableType (Equiv.Perm X)]
     (prp : PRPScheme K X) (adversary : PRPAdversary X) : ℝ :=
-    sorry
+  |((Pr[= true | prpRealExp prp adversary]).toReal)-((Pr[= true | prpIdealExp adversary]).toReal)|
 
 
 end PRPScheme
@@ -212,18 +268,72 @@ namespace PRFPRNGScheme
 
 variable {S X R : Type}
 
-/-- Construction of a PRF-PRNG scheme from a PRP and a PRG. -/
+/-- Construction of a PRF-PRNG scheme from a PRP and a PRG.
+
+The initialization is the identity because the state space is the PRP key space.
+The update follows the Double Ratchet construction by permuting the input with
+the PRP before feeding it to the PRG. -/
 def PRFPRNG (prp : PRPScheme S X) (prg : PRGScheme X (S × R)) :
     PRFPRNGScheme S S X R where
-  init := sorry
-  up := sorry
+  init :=
+    fun s => s
+  up := fun s x => prg.gen (prp.perm s x)
 
+section Security
+
+variable {S X R : Type}
+
+/- The informal proof sketch and motivation for the security statements in this
+section are recorded in `SecureMessaging/PRFPRNG/Security.md`. -/
+
+/-- Placeholder for the PRP reduction used in the PRF-PRNG security proof.
+
+The eventual definition should run the PRF-PRNG adversary inside a simulator
+and route the selected PRP call through the PRP challenge oracle. -/
+def prpRed (prp : PRPScheme S X) (prg : PRGScheme X (S × R))
+    (adversary : PPPAdversary S X R) (q : ℕ) :
+    PRPScheme.PRPAdversary X :=
+  sorry
+
+/-- Placeholder for the PRG reduction used in the PRF-PRNG security proof.
+
+The eventual definition should run the PRF-PRNG adversary inside a simulator
+and embed the PRG challenge at the selected PRG call. -/
+def prgRed (prp : PRPScheme S X) (prg : PRGScheme X (S × R))
+    (adversary : PPPAdversary S X R) (q : ℕ) :
+    PRGScheme.PRGAdversary (S × R) :=
+  sorry
+
+/-- Likely security proposition for the concrete PRP and PRG reductions.
+
+This is a candidate proof target for the construction. `security_exists` below
+repackages this proposition in existential form. -/
 theorem security
     [SampleableType S] [SampleableType X] [SampleableType R]
     [SampleableType (X → R)] [SampleableType (S × R)] [SampleableType (Equiv.Perm X)]
     (prp : PRPScheme S X) (prg : PRGScheme X (S × R))
     (adversary : PPPAdversary S X R) (q : ℕ) :
-    (sorry : Prop) :=
+    OracleComp.IsTotalQueryBound adversary q →
+      pppAdvantage (PRFPRNG prp prg) adversary ≤
+        (q : ℝ) * PRPScheme.prpAdvantage prp (prpRed prp prg adversary q) +
+          (q : ℝ) * PRGScheme.prgAdvantage prg (prgRed prp prg adversary q) :=
   sorry
+
+theorem security_exists
+    [SampleableType S] [SampleableType X] [SampleableType R]
+    [SampleableType (X → R)] [SampleableType (S × R)] [SampleableType (Equiv.Perm X)]
+    (prp : PRPScheme S X) (prg : PRGScheme X (S × R))
+    (adversary : PPPAdversary S X R) (q : ℕ) :
+    OracleComp.IsTotalQueryBound adversary q →
+      ∃ prpRed : PRPScheme.PRPAdversary X,
+      ∃ prgRed : PRGScheme.PRGAdversary (S × R),
+        pppAdvantage (PRFPRNG prp prg) adversary ≤
+          (q : ℝ) * PRPScheme.prpAdvantage prp prpRed +
+            (q : ℝ) * PRGScheme.prgAdvantage prg prgRed :=
+  fun hq =>
+    ⟨prpRed prp prg adversary q, prgRed prp prg adversary q,
+      security prp prg adversary q hq⟩
+
+end Security
 
 end PRFPRNGScheme
